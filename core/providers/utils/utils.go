@@ -5741,17 +5741,109 @@ func normalizeSchemaMap(schema *schemas.OrderedMap, p ToolSchemaPolicy, names bo
 	return updated, true
 }
 
+// Keywords a tool schema policy rewrites, searched for in raw schemas before any decode.
+var (
+	rawSchemaPatternKey = []byte(`"pattern"`)
+	rawSchemaFormatKey  = []byte(`"format"`)
+	rawJSONEscape       = []byte(`\u`)
+)
+
+// rawSchemaMayNeedPolicy reports whether a raw schema can hold a keyword p rewrites.
+// It is a byte search, so a property named "format" also matches, and so does any
+// \u escape, because a key may be spelled with one. Either only costs a decode that
+// finds nothing to change.
+func rawSchemaMayNeedPolicy(raw []byte, p ToolSchemaPolicy) bool {
+	if p.IsZero() {
+		return false
+	}
+	if (p.NormalizeNULEscape || p.StripLookaround || p.DropPattern) && bytes.Contains(raw, rawSchemaPatternKey) {
+		return true
+	}
+	if p.StringFormats != nil && bytes.Contains(raw, rawSchemaFormatKey) {
+		return true
+	}
+	return bytes.Contains(raw, rawJSONEscape)
+}
+
+// orderedJSONValue builds the value OrderedMap.UnmarshalJSON would, except that a
+// number stays a json.Number: a float64 would round integers past 2^53 and rewrite
+// 1.50 as 1.5, and the marshal writes a json.Number exactly as it was written.
+func orderedJSONValue(value gjson.Result) any {
+	switch {
+	case value.IsObject():
+		object := schemas.NewOrderedMap()
+		value.ForEach(func(key, member gjson.Result) bool {
+			object.Set(key.Str, orderedJSONValue(member))
+			return true
+		})
+		return object
+	case value.IsArray():
+		array := []any{}
+		value.ForEach(func(_, element gjson.Result) bool {
+			array = append(array, orderedJSONValue(element))
+			return true
+		})
+		return array
+	}
+	switch value.Type {
+	case gjson.Number:
+		return json.Number(value.Raw)
+	case gjson.String:
+		return value.Str
+	case gjson.True:
+		return true
+	case gjson.False:
+		return false
+	}
+	return nil
+}
+
+// applyRawToolSchemaPolicy applies p to parameters that MarshalJSON forwards as raw
+// bytes. The schema is decoded only when the bytes can hold a keyword p rewrites. The
+// whole document is walked, so root members without a typed field (patternProperties,
+// vendor keys) are handled like nested ones, and a rewritten schema stays raw, in the
+// client's key order. A schema with nothing to change is returned as is.
+func applyRawToolSchemaPolicy(params *schemas.ToolFunctionParameters, raw []byte, p ToolSchemaPolicy) (*schemas.ToolFunctionParameters, bool) {
+	if !rawSchemaMayNeedPolicy(raw, p) {
+		return params, false
+	}
+	// NewRawToolFunctionParameters validated the bytes as a JSON object, so the build
+	// and the marshal below do not fail in practice; if one did, the schema is sent
+	// as the caller built it.
+	root, ok := orderedJSONValue(gjson.ParseBytes(raw)).(*schemas.OrderedMap)
+	if !ok {
+		return params, false
+	}
+	normalized, changed := normalizeSchemaMap(root, p, false)
+	if !changed {
+		return params, false
+	}
+	data, err := normalized.MarshalJSON()
+	if err != nil {
+		return params, false
+	}
+	rewritten, err := schemas.NewRawToolFunctionParameters(data)
+	if err != nil {
+		return params, false
+	}
+	return rewritten, true
+}
+
 // ApplyToolSchemaPolicy applies p to a tool parameter schema, copy-on-write: a schema
-// with nothing to change is returned as-is and allocates nothing.
+// with nothing to change is returned as-is and allocates nothing. Raw parameters are
+// rewritten as raw JSON by applyRawToolSchemaPolicy.
 func ApplyToolSchemaPolicy(params *schemas.ToolFunctionParameters, p ToolSchemaPolicy) (*schemas.ToolFunctionParameters, bool) {
 	if params == nil {
 		return params, false
 	}
+	if raw := params.RawJSON(); raw != nil {
+		return applyRawToolSchemaPolicy(params, raw, p)
+	}
 
 	// The struct is copied on the first change only, so an unchanged schema does not
-	// allocate. Struct assignment carries the unexported keyOrder and
-	// explicitEmptyObject fields across, so a rewritten schema still serializes in
-	// the client's key order and an explicit `{}` stays `{}`.
+	// allocate. Struct assignment carries the unexported keyOrder and extra
+	// fields across, so a rewritten schema still serializes in the client's key
+	// order and an explicit `{}` stays `{}`.
 	var updated *schemas.ToolFunctionParameters
 	edit := func() *schemas.ToolFunctionParameters {
 		if updated == nil {

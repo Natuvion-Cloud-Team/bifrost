@@ -1770,7 +1770,7 @@ func mapBifrostServiceTierToGemini(tier schemas.BifrostServiceTier) ServiceTier 
 // marshalGeminiToolParameters marshals tool parameters, bounding recursive maps that
 // Gemini and Vertex both reject.
 func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flattenRoot, bound bool) (json.RawMessage, error) {
-	raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(params, flattenRoot && params.Properties.Len() == 0))
+	raw, err := providerUtils.MarshalSorted(schemas.FlattenRootCompositionIf(params, flattenRoot && !params.HasRootProperties()))
 	if err != nil || !bound {
 		return raw, err
 	}
@@ -1778,7 +1778,18 @@ func marshalGeminiToolParameters(params *schemas.ToolFunctionParameters, flatten
 }
 
 // boundGeminiInteractionsParameters bounds recursive maps in parameters that carry definitions.
+// Raw parameters are bounded as bytes and stay raw.
 func boundGeminiInteractionsParameters(params *schemas.ToolFunctionParameters) (*schemas.ToolFunctionParameters, error) {
+	if raw := params.RawJSON(); raw != nil {
+		if !gjson.GetBytes(raw, `\$defs`).Exists() && !gjson.GetBytes(raw, "definitions").Exists() {
+			return params, nil
+		}
+		out := schemas.BoundRecursiveToolSchemaMaps(raw)
+		if bytes.Equal(out, raw) {
+			return params, nil
+		}
+		return schemas.NewRawToolFunctionParameters(out)
+	}
 	if params == nil || (params.Defs.Len() == 0 && params.Definitions.Len() == 0) {
 		return params, nil
 	}

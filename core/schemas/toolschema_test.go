@@ -53,6 +53,132 @@ func TestFlattenRootCompositionWithoutCompositionIsUnchanged(t *testing.T) {
 	}
 }
 
+// Raw parameters (Go SDK) hold their root composition only in their bytes. They are flattened
+// like decoded ones and keep root members that have no typed field; without a root composition
+// they stay raw.
+func TestFlattenRootCompositionRawSchemas(t *testing.T) {
+	t.Run("root composition is flattened", func(t *testing.T) {
+		params, err := NewRawToolFunctionParameters([]byte(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","minProperties":1,"oneOf":[
+			{"type":"object","properties":{"kind":{"type":"string","const":"sales"},"region":{"type":"string"}},"required":["kind"]},
+			{"type":"object","properties":{"kind":{"type":"string","const":"inventory"},"warehouse":{"type":"string"}},"required":["kind"]}
+		]}`))
+		if err != nil {
+			t.Fatalf("raw parameters: %v", err)
+		}
+
+		flat, err := FlattenRootComposition(params)
+		if err != nil {
+			t.Fatalf("flatten: %v", err)
+		}
+		data, err := Marshal(flat)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		var root map[string]interface{}
+		if err := Unmarshal(data, &root); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		for _, keyword := range []string{"oneOf", "anyOf", "allOf"} {
+			if _, ok := root[keyword]; ok {
+				t.Fatalf("root %s left in place: %s", keyword, data)
+			}
+		}
+		properties, _ := root["properties"].(map[string]interface{})
+		for _, name := range []string{"kind", "region", "warehouse"} {
+			if _, ok := properties[name]; !ok {
+				t.Fatalf("property %q missing after flattening: %s", name, data)
+			}
+		}
+		if got := fmt.Sprint(root["required"]); got != "[kind]" {
+			t.Fatalf("required = %s, want [kind]: %s", got, data)
+		}
+		if root["$schema"] != "https://json-schema.org/draft/2020-12/schema" || root["minProperties"] != float64(1) {
+			t.Fatalf("root members without a typed field were dropped: %s", data)
+		}
+		if !params.HasRawJSON() {
+			t.Fatal("the caller's raw schema was changed")
+		}
+	})
+
+	t.Run("without a root composition it stays raw", func(t *testing.T) {
+		params, err := NewRawToolFunctionParameters([]byte(`{"type":"object","properties":{"note":{"anyOf":[{"type":"string"},{"type":"null"}]}}}`))
+		if err != nil {
+			t.Fatalf("raw parameters: %v", err)
+		}
+		flat, err := FlattenRootComposition(params)
+		if err != nil || flat != params {
+			t.Fatalf("got (%p, %v), want the same raw schema back", flat, err)
+		}
+	})
+
+	// A boolean schema is a valid union member, which the typed fields cannot hold: false never
+	// matches, so it adds no alternative, and true matches anything, so it requires nothing.
+	t.Run("boolean union members are flattened", func(t *testing.T) {
+		const branch = `{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`
+		for name, tc := range map[string]struct {
+			schema   string
+			required string
+		}{
+			"false in anyOf": {`{"type":"object","anyOf":[false,` + branch + `]}`, `["q"]`},
+			"true in oneOf":  {`{"type":"object","oneOf":[true,` + branch + `]}`, ``},
+			"true in allOf":  {`{"type":"object","allOf":[true,` + branch + `]}`, `["q"]`},
+		} {
+			t.Run(name, func(t *testing.T) {
+				params, err := NewRawToolFunctionParameters([]byte(tc.schema))
+				if err != nil {
+					t.Fatalf("raw parameters: %v", err)
+				}
+				flat, err := FlattenRootComposition(params)
+				if err != nil {
+					t.Fatalf("flatten: %v", err)
+				}
+				data, err := Marshal(flat)
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				if got := gjson.GetBytes(data, "properties.q.type").String(); got != "string" {
+					t.Fatalf("property q missing after flattening: %s", data)
+				}
+				if got := gjson.GetBytes(data, "required").Raw; got != tc.required {
+					t.Fatalf("required = %s, want %s: %s", got, tc.required, data)
+				}
+			})
+		}
+	})
+
+	// enum values need not be strings; one the typed field cannot hold is kept as written.
+	t.Run("a root enum of objects is kept", func(t *testing.T) {
+		params, err := NewRawToolFunctionParameters([]byte(`{"type":"object","enum":[{"q":"x"}],"anyOf":[{"properties":{"q":{"type":"string"}}}]}`))
+		if err != nil {
+			t.Fatalf("raw parameters: %v", err)
+		}
+		flat, err := FlattenRootComposition(params)
+		if err != nil {
+			t.Fatalf("flatten: %v", err)
+		}
+		data, err := Marshal(flat)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if got := gjson.GetBytes(data, "enum").Raw; got != `[{"q":"x"}]` || gjson.GetBytes(data, "anyOf").Exists() {
+			t.Fatalf("enum = %s, want the caller's enum and no anyOf: %s", got, data)
+		}
+		if got := gjson.GetBytes(data, "properties.q.type").String(); got != "string" {
+			t.Fatalf("property q missing after flattening: %s", data)
+		}
+	})
+
+	t.Run("a raw schema that does not decode is an error", func(t *testing.T) {
+		params, err := NewRawToolFunctionParameters([]byte(`{"required":"kind","oneOf":[{"type":"object"}]}`))
+		if err != nil {
+			t.Fatalf("raw parameters: %v", err)
+		}
+		if _, err := FlattenRootComposition(params); err == nil || errors.Is(err, ErrToolSchemaTooComplex) {
+			t.Fatalf("got %v, want a decode error", err)
+		}
+	})
+}
+
 func TestFlattenRootCompositionReportsExcessiveComplexity(t *testing.T) {
 	members := make([]string, 7) // 2^7 combinations exceed the 64-branch limit.
 	for i := range members {
@@ -286,6 +412,19 @@ func TestBoundRecursiveToolSchemaMaps(t *testing.T) {
 		{
 			name:  "integer beyond float64 precision",
 			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"id":{"const":9007199254740993},"r":{"$ref":"#/$defs/R"}}}`,
+		},
+		{
+			name:  "decimal beyond float64 precision",
+			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"id":{"const":9007199254740993.0},"r":{"$ref":"#/$defs/R"}}}`,
+		},
+		{
+			name:  "exponent beyond float64 precision",
+			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"id":{"const":9.007199254740993e15},"r":{"$ref":"#/$defs/R"}}}`,
+		},
+		{
+			name:  "decimals that float64 writes back the same",
+			input: `{"$defs":{"R":{"anyOf":[{"type":"string"},{"type":"object","additionalProperties":{"$ref":"#/$defs/R"}}]}},"properties":{"ratio":{"type":"number","minimum":0.1,"maximum":1.50,"multipleOf":1e-3},"r":{"$ref":"#/$defs/R"}}}`,
+			path:  "properties.r.anyOf.1.additionalProperties.anyOf.0.type", want: "string",
 		},
 		{
 			name:  "zod json value recursing through items and additionalProperties",

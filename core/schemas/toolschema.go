@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -51,21 +52,30 @@ func FlattenRootCompositionIf(params *ToolFunctionParameters, flatten bool) *Too
 // object schema: properties are unioned, conflicting definitions become a
 // property-level anyOf, and only fields every alternative requires stay
 // required. Providers that reject a root composition and code-mode stubs use
-// it. It returns ErrToolSchemaTooComplex past its depth, branch and work limits.
+// it. It returns ErrToolSchemaTooComplex past its depth, branch and work limits,
+// and an error when raw parameters do not decode.
 //
 // The result approximates the composition: it is what a provider or a model is shown, not a
 // validator. It covers what schema generators emit (local $defs/definitions references, $ref
 // siblings, boolean members); exact validation stays with whoever receives the arguments.
-// Schemas without a root composition take a zero-allocation fast path.
-// Rewrites use a new root and property map while sharing immutable nested
-// definitions, so the caller-owned schema is not mutated and large $defs
-// trees are not copied twice.
+// Schemas without a root composition take a zero-allocation fast path; raw
+// parameters are checked without decoding them and are decoded only when they
+// need the rewrite. Rewrites use a new root and property map while sharing
+// immutable nested definitions, so the caller-owned schema is not mutated and
+// large $defs trees are not copied twice.
 func FlattenRootComposition(input *ToolFunctionParameters) (*ToolFunctionParameters, error) {
 	if input == nil {
 		return nil, nil
 	}
-	if len(input.OneOf) == 0 && len(input.AnyOf) == 0 && len(input.AllOf) == 0 {
+	if !input.HasRootComposition() {
 		return input, nil
+	}
+	if input.HasRawJSON() {
+		materialized, err := input.Materialize()
+		if err != nil {
+			return nil, fmt.Errorf("tool input schema is not valid: %w", err)
+		}
+		input = materialized
 	}
 
 	out := new(*input)
@@ -788,22 +798,42 @@ func withRefAnnotations(expanded any, ref *OrderedMap) any {
 }
 
 // toolSchemaRewritable rejects documents a rewrite would alter beyond its references: a $ref that is
-// not a string, or an integer that a float64 decode would round.
+// not a string, or a number that a float64 decode would change.
 func toolSchemaRewritable(n gjson.Result) bool {
 	ok := true
 	n.ForEach(func(key, value gjson.Result) bool {
 		switch {
 		case key.Str == "$ref" && value.Type != gjson.String:
 			ok = false
-		case value.Type == gjson.Number && !strings.ContainsAny(value.Raw, ".eE"):
-			i, err := strconv.ParseInt(value.Raw, 10, 64)
-			ok = err == nil && i <= 1<<53 && i >= -(1<<53)
+		case value.Type == gjson.Number:
+			ok = numberSurvivesFloat64(value.Raw)
 		case value.IsObject() || value.IsArray():
 			ok = toolSchemaRewritable(value)
 		}
 		return ok
 	})
 	return ok
+}
+
+// numberSurvivesFloat64 reports whether a JSON number keeps its value through the float64
+// decode and the marshal of a rewrite. 0.1 and 1.50 do, since the marshal writes the shortest
+// form that reads back as the same float64; 9007199254740993, 9007199254740993.0 and
+// 9.007199254740993e15 would all come back as 9007199254740992.
+func numberSurvivesFloat64(literal string) bool {
+	if !strings.ContainsAny(literal, ".eE") {
+		i, err := strconv.ParseInt(literal, 10, 64)
+		return err == nil && i <= 1<<53 && i >= -(1<<53)
+	}
+	f, err := strconv.ParseFloat(literal, 64)
+	if err != nil {
+		return false
+	}
+	exact, ok := new(big.Rat).SetString(literal)
+	if !ok {
+		return false
+	}
+	written, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 64))
+	return ok && exact.Cmp(written) == 0
 }
 
 func (w *recursiveMapSchemaWalk) resolve(ref string) *OrderedMap {
