@@ -1189,6 +1189,10 @@ func convertToolFunctionParametersToMCPInputSchema(params *schemas.ToolFunctionP
 			Properties: make(map[string]any),
 		}
 	}
+	// Raw parameters from the Go SDK hold the schema as bytes; the fields below read the typed form.
+	if typed, err := params.Materialize(); err == nil {
+		params = typed
+	}
 
 	inputSchema := mcp.ToolInputSchema{
 		Type:     params.Type,
